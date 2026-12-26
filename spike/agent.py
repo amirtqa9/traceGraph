@@ -9,6 +9,7 @@ from __future__ import annotations
 import operator
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
@@ -21,9 +22,10 @@ from langgraph.graph import START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.store.base import BaseStore
+from langgraph.store.memory import InMemoryStore
 from typing_extensions import TypedDict
 
-from tracegraph import BlobStore, EventLog, FindingsLedger, Recorder, TaskRegistry
+from tracegraph import ActionEvent, BlobStore, EventLog, FindingsLedger, Recorder, TaskRegistry
 from tracegraph.findings import make_record_finding_tool
 from tracegraph.cache import ActionCache
 from tracegraph.resources import FilesystemAdapter, ResourceRegistry, filesystem_tool_resources
@@ -130,10 +132,17 @@ def components(store: BaseStore, project_id: str, data_dir: str | os.PathLike[st
 
 
 def build_agent(model: BaseChatModel, workspace: Path, tg: TraceGraphComponents, *, checkpointer, store,
-                cache_mode: str = "off"):
+                cache_mode: str = "off", cache_seed: Sequence[ActionEvent] | None = None):
+    """With `cache_seed`, the action cache gets a private index holding only those events
+    (plus this agent's own calls), instead of the project-wide one in `store`."""
     fs = FilesystemAdapter(workspace)
     registry = ResourceRegistry(fs)
-    cache = ActionCache(store, tg.events.project_id, tg.events, registry, cache_mode) if cache_mode != "off" else None
+    cache = None
+    if cache_mode != "off":
+        index = store if cache_seed is None else InMemoryStore()
+        cache = ActionCache(index, tg.events.project_id, tg.events, registry, cache_mode)
+        for event in cache_seed or ():
+            cache.record(event, event.args)
     recorder = Recorder(
         tg.events,
         tg.blobs,

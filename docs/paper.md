@@ -26,7 +26,7 @@ sessions. We use a scripted model (mechanism checks) and a live open-weight mode
 
 - **When the code changed between sessions,** resuming with the earlier session's context
   succeeded only 27–33% of the time, whether that context was full history, masked
-  history or the model's own summary. 61 of their 69 wrong answers named the stale, old
+  history or the model's own summary. 61 of their 64 wrong answers named the stale, old
   location.
 - **Strategies that carried no stale observations** scored 90–97%.
 - **With nothing changed,** all strategies were statistically indistinguishable (83–100%).
@@ -67,7 +67,7 @@ Contributions:
 - An **evaluation harness** that interrupts agents and compares eight resume strategies,
   including a scenario where the world changes between sessions. Standard benchmarks
   hide that case.
-- A beta implementation on LangGraph 1.2 with 121 offline tests, SQLite persistence and a CLI.
+- A beta implementation on LangGraph 1.2 with 140 offline tests, SQLite persistence and a CLI.
 
 ## 2. Background and related work
 
@@ -117,8 +117,9 @@ numbers are self-reported. Full citations are in §11.
 | Thought `th_…` | model (working memory) or provider (reasoning) | hypotheses with confidence and supports, plan, open questions, next step; or normalized reasoning text plus opaque payload with replay scope | hypothesis |
 | Task | caller | task and constraints, verbatim | instruction |
 
-The model never authors events. Cited IDs that don't exist are rejected, and a finding
-with no verified source is *unsourced* and excluded from resume.
+The model never authors events. A citation counts only if it names a successful event or a
+sourced finding; anything else is rejected. A finding with no verified source is
+*unsourced*, is excluded from resume, and cannot supersede another.
 
 ### 3.2 Read sets and validation
 
@@ -128,8 +129,10 @@ A resource key is `scheme:locator` relative to a project root. Fingerprints:
 - `git:` working-copy blob IDs.
 
 Each tool declares the keys it reads and writes. The Recorder fingerprints reads before
-the call and writes after it. A finding's read set is the union of its sources' read sets,
-transitively, so staleness cascades. The validator gives a verdict against *any* checkout
+the call and writes after it. A finding's read set merges every event under its sources,
+transitively, so staleness cascades. Per resource it keeps the oldest observation since the
+last cited write: a write replaces what was there before, but a later read never refreshes
+an earlier one. The validator gives a verdict against *any* checkout
 of the project:
 - **valid:** every input could be re-checked and still fingerprints the same;
 - **stale:** with the changed keys (a confirmed change wins over an uncheckable key);
@@ -159,7 +162,7 @@ together. A thought becomes trusted only when promoted to a sourced finding.
 1. the verbatim task and constraints (never summarized);
 2. current findings (inputs re-checked and unchanged);
 3. unverified findings, whose inputs could not be re-checked here;
-4. stale findings with what changed;
+4. stale findings with what changed (TODOs are flagged the same way);
 5. side effects already performed (pending writes and external calls flagged as
    outcome unknown);
 6. optionally working memory (flagged if its supports changed) and provider reasoning
@@ -195,7 +198,7 @@ The implementation is Python 3.12 on LangGraph 1.2 / langchain-core 1.7 (`src/tr
 - `gc` expires by age (keeping provenance chains intact) and mark-and-sweeps blobs.
 - A `tracegraph` CLI inspects, validates, briefs and collects garbage.
 
-The offline suite has 121 tests. A scripted chat model drives real LangGraph graphs; a fake
+The offline suite has 140 tests. A scripted chat model drives real LangGraph graphs; a fake
 `claude` binary tests the `claude -p` Messages-API shim; temporary git repositories test
 snapshots.
 
@@ -224,7 +227,8 @@ Answers have the form `ANSWER: path::function`.
   - `slim_reasoning`: plus provider reasoning;
   - `scratch`: the task alone.
 - Scenario `none` resumes on the same repo. In `bug_moved` the bug moves between sessions,
-  so the source's conclusions are stale.
+  so the source's conclusions are stale. `unrelated_edit` (added after run 1) changes a file
+  the task does not involve, to measure false "stale" flags.
 
 **Metrics.**
 - Correctness, reported with 95% Wilson intervals.
@@ -252,7 +256,7 @@ the intended mechanics exactly. These are tests of the machinery, not of model b
   changed file, and the agent re-checks only that.
 - With nothing changed, `slim_validated` costs zero extra tool calls: the finding is
   trusted and the answer is given from the brief.
-- All 121 offline tests pass (`tests/`).
+- All 140 offline tests pass (`tests/`).
 
 ### 6.2 Live run 1: default prompt (gpt-oss:120b, 480 runs)
 
@@ -337,7 +341,7 @@ progress when this version was written. Its results will be added as
 result (run 1). When the world changed between sessions:
 - every strategy that carries the earlier session's observations scored 27–33%: full
   history, masked history and the model's own summary;
-- 61 of their 69 wrong answers named exactly the old location;
+- 61 of their 64 wrong answers named exactly the old location;
 - strategies that carry no stale observations scored 90–97%;
 - the 95% intervals do not overlap.
 
@@ -380,6 +384,16 @@ key. That is left to future work (§9).
 
 ## 8. Limitations and threats to validity
 
+- **Harness faults in run 1**, fixed since; the figures in §6.2 have not been re-run:
+  - "cache hits" came from an index shared by all runs, so it depends on run order;
+  - listing or searching from the repository root reached `tests/` without counting as a
+    violation, so violations are undercounted;
+  - `full` and `masked` still sent the source session's reasoning back to the model;
+  - totals omit output tokens, the source session and the summary call. By input plus output
+    per resumed run, `slim_validated` used more than `full` (7.2k vs 5.0k unchanged, 7.3k vs
+    5.3k moved);
+  - with no findings or working memory recorded, `slim`, `slim_memory` and `slim_validated`
+    started from near-identical prompts, so differences between them are noise.
 - **One open-weight model, one provider.** All live numbers come from `gpt-oss:120b` on
   Ollama cloud. No live Claude, OpenAI or Gemini results.
 - **Small, synthetic tasks.** Ten single-bug tasks in an eight-module codebase, with short

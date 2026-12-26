@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import dataclasses
 import re
+import time
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
@@ -52,6 +54,7 @@ class ActionEvent:
     cached_from: str | None = None  # served from this earlier event instead of running (enforcing cache)
     would_hit: str | None = None  # an earlier valid event the cache could have served (advisory cache)
     pre_snapshot: str | None = None  # workspace snapshot taken before a write
+    recorded_at: int = 0  # time.time_ns() when recorded; orders observations of one resource
     schema_version: int = SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
@@ -61,6 +64,24 @@ class ActionEvent:
     def from_dict(cls, value: dict[str, Any]) -> "ActionEvent":
         check_schema(value, "event")
         return cls(**value)
+
+
+def event_state(event: ActionEvent) -> dict[str, str]:
+    """What the world must still look like for `event` to hold: what it read, overridden
+    by what it left written."""
+    return {**event.read_set, **event.write_set}
+
+
+def combined_state(events: Iterable[ActionEvent]) -> dict[str, str]:
+    """`event_state` across several events: per resource, the oldest observation since the
+    last write to it. A later read never refreshes an earlier one (the earlier content may
+    be what a conclusion came from), but a write replaces what was there before."""
+    state: dict[str, str] = {}
+    for event in sorted(events, key=lambda e: (e.recorded_at, bool(e.write_set))):
+        for key, fingerprint in event.read_set.items():
+            state.setdefault(key, fingerprint)
+        state.update(event.write_set)
+    return state
 
 
 class EventLog:
@@ -120,6 +141,7 @@ class Recorder:
     - `snapshotter` (M5): a workspace snapshot is taken before every write tool.
     - Write and external tools are recorded as `pending` before they run, so a crash or an
       exception still leaves a record that a side effect may have happened.
+    - A failed call to a tool that does not exist is recorded as a `read`: nothing ran.
     - Tools may return a ToolMessage or a LangGraph `Command`; both are recorded. For a
       Command, the ToolMessage for this call inside `update["messages"]` is the output.
     - Tools in `untracked` (TraceGraph's own bookkeeping tools) pass through unrecorded.
@@ -204,12 +226,16 @@ class Recorder:
             if kind in ("write", "external"):
                 self.events.put(ActionEvent(
                     **base, output_ref=self.blobs.put(b""), status=PENDING, read_set=read_set,
+                    recorded_at=time.time_ns(),
                     redactions=sorted(set(arg_kinds)),
                 ))
             result = execute(request)
             message = _tool_message_for(result, tool_call_id)
             output = message_text(message.content) if message is not None else ""
             status = message.status if message is not None else "success"
+
+        if status == "error" and getattr(request, "tool", True) is None:
+            base["kind"] = "read"  # no such tool, so nothing ran and there is no side effect
 
         kinds: set[str] = set(arg_kinds)
         if self.redact:
@@ -226,6 +252,7 @@ class Recorder:
             redactions=sorted(kinds),
             cached_from=served.event_id if served is not None else None,
             would_hit=hit.event_id if hit is not None and served is None else None,
+            recorded_at=time.time_ns(),
         )
         self.events.put(event)
         if self.cache is not None and served is None:

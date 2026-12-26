@@ -11,12 +11,14 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 MIGRATIONS: dict[int, Callable[[dict[str, Any]], dict[str, Any]]] = {
     # v1 -> v2: added redactions/cached_from/would_hit/pre_snapshot (events) and
     # read_set (findings). Defaults cover them, so the upgrade only stamps the version.
     1: lambda value: {**value, "schema_version": 2},
+    # v2 -> v3: added recorded_at (events). Old events default to 0, i.e. oldest.
+    2: lambda value: {**value, "schema_version": 3},
 }
 
 

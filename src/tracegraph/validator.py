@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from tracegraph.events import ActionEvent, EventLog
+from tracegraph.events import ActionEvent, EventLog, combined_state, event_state
 from tracegraph.findings import Finding
 from tracegraph.resources import ResourceRegistry
 from tracegraph.thoughts import ThoughtState
@@ -50,15 +50,11 @@ class Validator:
         return Verdict(subject_id, status, cmp.changed, cmp.unavailable)
 
     def event(self, event: ActionEvent) -> Verdict:
-        return self.check(event.event_id, event.read_set)
+        return self.check(event.event_id, event_state(event))
 
     def finding(self, finding: Finding) -> Verdict:
         return self.check(finding.finding_id, finding.read_set)
 
     def thought(self, thought: ThoughtState, events: EventLog) -> Verdict:
-        read_set: dict[str, str] = {}
-        for event_id in thought.supports:
-            event = events.get(event_id)
-            if event is not None:
-                read_set.update(event.read_set)
-        return self.check(thought.thought_id, read_set)
+        supports = [e for e in map(events.get, thought.supports) if e is not None]
+        return self.check(thought.thought_id, combined_state(supports))
