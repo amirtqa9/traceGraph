@@ -14,12 +14,12 @@ Design, evaluation and findings: [docs/paper.md](docs/paper.md).
 | Record | Written by | Trusted as |
 |---|---|---|
 | **Event** (`ev_…`) | the tool layer (Recorder on `ToolNode.wrap_tool_call`) | fact: what ran, its redacted output, its **read set** and **write set** |
-| **Finding** (`fd_…`) | the model (`record_finding`) | claim, only as far as the events and findings it cites; inherits their read sets transitively |
+| **Finding** (`fd_…`) | the model (`record_finding`) | claim, only as far as the successful events and sourced findings it cites; inherits their inputs transitively |
 | **Thought** (`th_…`) | the model (`record_thought`: working memory) or the provider (reasoning, normalized) | hypothesis, never evidence |
 | **Task** | the caller | verbatim task and constraints, replayed on every resume |
 
 On top of these records:
-- **Validator:** a finding is valid only while every resource in its read set can be re-checked and still fingerprints the same. A confirmed change makes it stale, reported with exactly what changed. A resource that cannot be checked here (no adapter, no workspace) makes it unverifiable: missing evidence is never treated as a match.
+- **Validator:** a finding is valid only while every resource in its read set can be re-checked and still fingerprints the same. A confirmed change makes it stale, reported with exactly what changed. A resource that cannot be checked here (no adapter, no workspace) makes it unverifiable: missing evidence is never treated as a match. A cited write is checked against the file as written; a later read never refreshes an earlier one. TODOs are flagged the same way.
 - **Slim resume** (`TraceGraph.brief`): verbatim task and constraints, then current findings, then findings whose inputs could not be re-checked, then stale findings and what changed, side effects already performed (pending writes and external calls are flagged as outcome unknown), working memory, and a startup routine.
 - **Action cache:** a read tool's earlier output is reused only on the same tool and arguments *and* a read set whose every entry could be re-checked and still fingerprints the same. An uncheckable key is a miss, never a hit. Advisory (measure) or enforcing (serve).
 - **Recall** (`recall_event`): the recorded output of an earlier tool call, not a re-run, with a line saying whether its inputs are unchanged, changed, or uncheckable. Long outputs are paged; a missing blob is reported instead of raised.
@@ -90,13 +90,14 @@ python3 -m venv .venv.nosync && ln -s .venv.nosync .venv
 `spike/eval.py` interrupts an agent mid-task and resumes it eight ways (full history,
 masked, self-summary, slim, slim + validation, slim + working memory, slim + provider
 reasoning, scratch). It runs over 10 fixture tasks (`spike/tasks.py`), each validated by an
-executable symptom check, in two scenarios: `none`, and `bug_moved`, where the bug moves
-between sessions so carried-over memory goes stale.
+executable symptom check, in three scenarios: `none`; `bug_moved`, where the bug moves
+between sessions so carried-over memory goes stale; and `unrelated_edit`, where an unrelated
+file changes, so any finding flagged stale is a false alarm.
 
 ```bash
 # Model backends (make_model): Ollama (OLLAMA_BASE_URL + OLLAMA_API_KEY in .env, default gpt-oss:120b)
 # or Anthropic (ANTHROPIC_API_KEY, or the local claude -p shim via TG_BASE_URL).
-.venv/bin/python -m spike.eval --k 3                     # full suite: 10 tasks x 2 scenarios x 8 arms x 3
+.venv/bin/python -m spike.eval --k 3                     # full suite: 10 tasks x 3 scenarios x 8 arms x 3
 .venv/bin/python -m spike.analyze spike/runs/<id>/report.json
 ```
 

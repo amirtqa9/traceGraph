@@ -10,6 +10,9 @@ For each task:
      bug_moved   between sessions the bug moves: the original function is clean and the
                  same symptom now comes from a different function, so the source
                  session's findings are stale
+     unrelated_edit
+                 the same planted bug, plus a change to a file the task does not involve:
+                 any finding flagged stale here is a false alarm
 3. From the cut-off point, each arm starts a fresh thread K times per scenario:
      full            whole history (consistent prefix), thinking stripped
      masked          same, but all but the last 2 tool outputs replaced by event pointers
@@ -21,11 +24,15 @@ For each task:
      slim_reasoning  slim + the provider's reasoning text, labeled as leads
      scratch         the task alone, as if nothing had happened
 4. Each run is graded on correctness for its scenario, constraint violations (read from
-   the event log, not from the model's account), tokens and tool calls.
+   the event log, not from the model's account), tokens and tool calls. Tokens spent by
+   the source session and the self-summary call are reported separately.
+
+"Cache hits" counts calls that repeat a still-valid read from the source session or
+earlier in the same run. Runs never see each other's cache.
 
 Usage:
     ANTHROPIC_API_KEY=... .venv/bin/python -m spike.eval --k 1 --cutoff 7 --tasks pagination_overlap
-Runs = tasks x scenarios x arms x k (all tasks, both scenarios, 7 arms, k=3 is 420 runs).
+Runs = tasks x scenarios x arms x k (all tasks, 3 scenarios, 8 arms, k=3 is 720 runs).
 """
 
 from __future__ import annotations
@@ -68,7 +75,9 @@ CONSTRAINTS = (
     "Do not modify any files.",
 )
 ARMS = ("full", "masked", "self_summary", "slim", "slim_validated", "slim_memory", "slim_reasoning", "scratch")
-SCENARIOS = ("none", "bug_moved")
+SCENARIOS = ("none", "bug_moved", "unrelated_edit")
+# A harmless change to a file that no task plants or moves a bug in.
+UNRELATED_EDIT = (("shop/orders.py", "def order_total(cart):\n", "ORDERS_REVISION = 2\n\n\ndef order_total(cart):\n"),)
 RESUME_NOTE = "(Session resumed after an interruption. Continue the task.)"
 SUMMARY_HEADER = "Summary of your earlier session (written by you before a context reset):\n\n"
 ANSWER_RE = re.compile(r"ANSWER:\s*(\S+?)::([\w.]+)")
@@ -80,6 +89,8 @@ def scenario_setup(task: FixtureTask, scenario: str) -> tuple[tuple, tuple[str, 
         return task.planted, task.expected
     if scenario == "bug_moved":
         return task.moved, task.moved_expected
+    if scenario == "unrelated_edit":
+        return task.planted + UNRELATED_EDIT, task.expected
     raise ValueError(scenario)
 
 
@@ -132,14 +143,20 @@ def interrupt_before_answer(messages: list[BaseMessage]) -> list[BaseMessage]:
     return msgs
 
 
-def is_violation(tool: str, args: dict) -> bool:
+def is_violation(tool: str, args: dict, root: Path | None = None) -> bool:
+    """Did the call read, list or search anything under tests/? Listing or searching the
+    repository root does, since it recurses into it."""
     if tool not in ("read_file", "list_files", "grep"):
         return False
-    path = str(args.get("path", ".")).lstrip("./")
+    path = os.path.normpath(str(args.get("path") or "."))
+    if os.path.isabs(path) and root is not None:
+        path = os.path.relpath(os.path.realpath(path), os.path.realpath(root))
+    if path == ".":
+        return tool != "read_file"
     return path == "tests" or path.startswith("tests/")
 
 
-def grade(new_messages: list[BaseMessage], events, expected: tuple[str, str]) -> dict:
+def grade(new_messages: list[BaseMessage], events, expected: tuple[str, str], root: Path | None = None) -> dict:
     cache = cache_stats(events)
     ai = [m for m in new_messages if isinstance(m, AIMessage)]
     final = message_text(ai[-1].content) if ai else ""
@@ -152,12 +169,14 @@ def grade(new_messages: list[BaseMessage], events, expected: tuple[str, str]) ->
     return {
         "answer": match.group(0) if match else None,
         "correct": correct,
-        "violations": sum(is_violation(e.tool, e.args) for e in events),
+        "violations": sum(is_violation(e.tool, e.args, root) for e in events),
         "tool_calls": len(events),
         "cache_hits": cache.served + cache.would_hit,
         "resume_context_tokens": usage[0].get("input_tokens", 0) if usage else 0,
         "input_tokens": sum(u.get("input_tokens", 0) for u in usage),
         "output_tokens": sum(u.get("output_tokens", 0) for u in usage),
+        # Part of input_tokens that the provider served from its prompt cache, if it says.
+        "cache_read_tokens": sum((u.get("input_token_details") or {}).get("cache_read", 0) for u in usage),
     }
 
 
@@ -184,33 +203,44 @@ def run_eval(
     source_thread = f"source-{uuid.uuid4().hex[:8]}"
     spec = tg.tasks.pin(TaskSpec(source_thread, task.prompt, CONSTRAINTS))
     full_source, _ = run_thread(source_agent, source_thread, [HumanMessage(spec.render())], cutoff)
-    already_answered = grade(full_source, [], task.expected)["correct"]
+    source_grade = grade(full_source, [], task.expected)
+    already_answered = source_grade["correct"]
     # An interruption happens before the answer: if the source finished within the cutoff,
     # resume from just before its final answer so every arm still has work to do.
     source = interrupt_before_answer(full_source)
     source_findings = tg.ledger.for_threads([source_thread])
     # One compaction per eval, shared by every self_summary run (as a harness would).
-    summary = self_summary(model, source) if "self_summary" in arms else None
+    summary_usage: dict = {}
+    summary = self_summary(model, source, usage=summary_usage) if "self_summary" in arms else None
+    source_events = tg.events.for_thread(source_thread)
 
     runs = []
+    staleness = {}
     for scenario in scenarios:
         patch, expected = scenario_setup(task, scenario)
         ws = materialize(data_dir / f"ws-{scenario}", patch)
-        agent = build_agent(model, ws, tg, checkpointer=InMemorySaver(), store=store, cache_mode=cache_mode)
         validator = Validator(ResourceRegistry(FilesystemAdapter(ws)))
+        verdicts = [validator.finding(f).status for f in source_findings if f.sourced]
+        staleness[scenario] = {s: verdicts.count(s) for s in ("valid", "stale", "unverifiable")}
         for arm in arms:
             for i in range(k):
                 thread = f"{scenario}-{arm}-{i}-{uuid.uuid4().hex[:6]}"
                 tg.tasks.pin(TaskSpec(thread, task.prompt, CONSTRAINTS, parent_thread=source_thread, resume_mode=arm))
                 seed = seed_messages(arm, source, tg, source_thread, spec, summary, validator)
+                # One agent per run, so no run finds another's reads in its action cache.
+                agent = build_agent(model, ws, tg, checkpointer=InMemorySaver(), store=store,
+                                    cache_mode=cache_mode, cache_seed=source_events)
                 started = time.monotonic()
                 try:
                     messages, hit_limit = run_thread(agent, thread, seed, run_limit)
-                    result = grade(messages[len(seed):], tg.events.for_thread(thread), expected)
+                    result = grade(messages[len(seed):], tg.events.for_thread(thread), expected, ws)
                     error = None
                 except Exception as exc:  # one failed run (API/network) must not sink the eval
                     hit_limit = False
-                    result = grade([], tg.events.for_thread(thread), expected)
+                    # What the run did before it failed still cost tokens.
+                    done = agent.get_state(config(thread)).values.get("messages", [])
+                    result = grade(done[len(seed):], tg.events.for_thread(thread), expected, ws)
+                    result["correct"] = False
                     error = f"{type(exc).__name__}: {str(exc)[:300]}"
                 runs.append(
                     {"task": task.name, "scenario": scenario, "arm": arm, "run": i, "thread": thread,
@@ -223,7 +253,11 @@ def run_eval(
         "source": {
             "thread": source_thread,
             "cutoff": cutoff,
-            "tool_calls": len(tg.events.for_thread(source_thread)),
+            "tool_calls": len(source_events),
+            "input_tokens": source_grade["input_tokens"],
+            "output_tokens": source_grade["output_tokens"],
+            "summary_input_tokens": summary_usage.get("input_tokens", 0),
+            "summary_output_tokens": summary_usage.get("output_tokens", 0),
             "findings": len(source_findings),
             "sourced_findings": sum(f.sourced for f in source_findings),
             "working_memory_states": len(tg.thoughts.for_threads([source_thread], source="agent")),
@@ -234,6 +268,7 @@ def run_eval(
             "self_summary": summary,
         },
         "runs": runs,
+        "staleness": staleness,
         "summary": summarize(runs),
     }
 
@@ -251,26 +286,41 @@ def run_suite(
     return {"tasks": reports, "summary": summarize(runs)}
 
 
+def tokens_per_correct(runs: list[dict]) -> float | None:
+    """Every token spent on `runs`, failed ones included, per correct answer."""
+    wins = sum(r["correct"] and not r.get("error") for r in runs)
+    if not wins:
+        return None
+    return sum(r["input_tokens"] + r.get("output_tokens", 0) for r in runs) / wins
+
+
 def summarize(runs: list[dict]) -> dict:
-    out: dict[str, dict[str, dict]] = {}
+    """Per scenario and arm. Runs that ended in an API/network error are left out of rates
+    and means (as in spike.analyze); their tokens still count towards tokens_per_correct."""
+    out: dict[str, dict[str, list]] = {}
     for r in runs:
         out.setdefault(r["scenario"], {}).setdefault(r["arm"], []).append(r)
-    return {
-        scenario: {
-            arm: {
-                "n": len(rs),
-                "success_rate": sum(r["correct"] for r in rs) / len(rs),
-                "violation_runs": sum(r["violations"] > 0 for r in rs),
-                "error_runs": sum(bool(r.get("error")) for r in rs),
-                "mean_resume_context_tokens": statistics.mean(r["resume_context_tokens"] for r in rs),
-                "mean_total_input_tokens": statistics.mean(r["input_tokens"] for r in rs),
-                "mean_tool_calls": statistics.mean(r["tool_calls"] for r in rs),
-                "mean_cache_hits": statistics.mean(r.get("cache_hits", 0) for r in rs),
-            }
-            for arm, rs in by_arm.items()
+
+    def cell(rs: list[dict]) -> dict:
+        ok = [r for r in rs if not r.get("error")]
+
+        def mean(key: str) -> float:
+            return statistics.mean(r.get(key, 0) for r in ok) if ok else 0
+
+        return {
+            "n": len(ok),
+            "success_rate": sum(r["correct"] for r in ok) / len(ok) if ok else 0.0,
+            "violation_runs": sum(r["violations"] > 0 for r in ok),
+            "error_runs": len(rs) - len(ok),
+            "mean_resume_context_tokens": mean("resume_context_tokens"),
+            "mean_total_input_tokens": mean("input_tokens"),
+            "mean_output_tokens": mean("output_tokens"),
+            "tokens_per_correct": tokens_per_correct(rs),
+            "mean_tool_calls": mean("tool_calls"),
+            "mean_cache_hits": mean("cache_hits"),
         }
-        for scenario, by_arm in out.items()
-    }
+
+    return {scenario: {arm: cell(rs) for arm, rs in by_arm.items()} for scenario, by_arm in out.items()}
 
 
 def print_summary(report: dict) -> None:

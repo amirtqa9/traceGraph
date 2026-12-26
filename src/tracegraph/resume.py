@@ -13,25 +13,32 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 from langchain_core.tools import BaseTool, tool
 
 from tracegraph.cas import BlobStore
-from tracegraph.events import EVENT_ID_RE, PENDING, EventLog, message_text
+from tracegraph.events import EVENT_ID_RE, PENDING, EventLog, event_state, message_text
 from tracegraph.findings import FindingsLedger
 from tracegraph.tasks import TaskRegistry
 from tracegraph.thoughts import ThoughtLog
 from tracegraph.validator import Validator
 
 
+def _verdict_note(verdict) -> str:
+    """The line under a finding or TODO saying why it is not current, or ""."""
+    if verdict is None or verdict.status == "valid":
+        return ""
+    if verdict.status == "stale":
+        return f"\n  changed since: {', '.join(verdict.changed_locators)}"
+    if verdict.unavailable:
+        locs = ", ".join(sorted(k.partition(":")[2] or k for k in verdict.unavailable))
+        return f"\n  (could not re-check here: {locs})"
+    return "\n  (inputs not tracked; cannot be checked for staleness)"
+
+
+def _flag(verdict) -> str:
+    return "STALE " if verdict is not None and verdict.status == "stale" else ""
+
+
 def _render_finding(f, verdict=None) -> str:
-    flag = "STALE " if verdict is not None and verdict.status == "stale" else ""
-    line = f"- [{f.finding_id}] {flag}({f.kind}) {f.text}\n  method: {f.method}; sources: {', '.join(f.sources)}"
-    if verdict is not None and verdict.status == "stale":
-        line += f"\n  changed since: {', '.join(verdict.changed_locators)}"
-    elif verdict is not None and verdict.status == "unverifiable":
-        if verdict.unavailable:
-            locs = ", ".join(sorted(k.partition(":")[2] or k for k in verdict.unavailable))
-            line += f"\n  (could not re-check here: {locs})"
-        else:
-            line += "\n  (inputs not tracked; cannot be checked for staleness)"
-    return line
+    line = f"- [{f.finding_id}] {_flag(verdict)}({f.kind}) {f.text}\n  method: {f.method}; sources: {', '.join(f.sources)}"
+    return line + _verdict_note(verdict)
 
 
 def slim_brief(
@@ -62,7 +69,7 @@ def slim_brief(
     unsourced = len(findings) - len(sourced)
     todos = [f for f in sourced if f.kind == "todo"]
     carried = [f for f in sourced if f.kind != "todo"]
-    verdicts = {f.finding_id: validator.finding(f) for f in carried} if validator else {}
+    verdicts = {f.finding_id: validator.finding(f) for f in sourced} if validator else {}
     def status(f) -> str | None:
         v = verdicts.get(f.finding_id)
         return v.status if v is not None else None
@@ -93,7 +100,10 @@ def slim_brief(
         out += ["", "## Stale findings (their inputs changed since; do NOT rely on them)"]
         out += [_render_finding(f, verdicts[f.finding_id]) for f in stale]
     if todos:
-        out += ["", "## Open TODOs"] + [f"- [{f.finding_id}] {f.text}" for f in todos]
+        out += ["", "## Open TODOs"] + [
+            f"- [{f.finding_id}] {_flag(verdicts.get(f.finding_id))}{f.text}{_verdict_note(verdicts.get(f.finding_id))}"
+            for f in todos
+        ]
     if unsourced:
         out += ["", f"({unsourced} unsourced finding(s) were dropped as untrusted.)"]
     if events is not None:
@@ -152,8 +162,12 @@ def consistent_prefix(messages: list[BaseMessage]) -> list[BaseMessage]:
     return msgs
 
 
+REASONING_KWARGS = frozenset({"reasoning", "reasoning_content"})
+
+
 def strip_reasoning(messages: list[BaseMessage]) -> list[BaseMessage]:
-    """Remove thinking blocks from copied AI turns.
+    """Remove reasoning from copied AI turns, whether it is a content block or in
+    `additional_kwargs` (where e.g. langchain-ollama keeps it, and sends it back).
 
     Histories copied into a new thread are edited (masked), and current Claude models
     tie thinking blocks to the exact conversation that produced them. Stripping them
@@ -164,6 +178,9 @@ def strip_reasoning(messages: list[BaseMessage]) -> list[BaseMessage]:
         if isinstance(m, AIMessage) and isinstance(m.content, list):
             kept = [b for b in m.content if not (isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking", "reasoning"))]
             m = m.model_copy(update={"content": kept or ""})
+        if isinstance(m, AIMessage) and REASONING_KWARGS & m.additional_kwargs.keys():
+            kwargs = {k: v for k, v in m.additional_kwargs.items() if k not in REASONING_KWARGS}
+            m = m.model_copy(update={"additional_kwargs": kwargs})
         out.append(m)
     return out
 
@@ -197,7 +214,7 @@ def _freshness(event, validator: Validator | None) -> str | None:
     """One line on whether this recorded output still matches the world, or None."""
     if event.status == PENDING:
         return "NOTE: this call's outcome is unknown (it never reported back); it may or may not have happened."
-    if validator is None or not event.read_set:
+    if validator is None or not event_state(event):
         return None
     verdict = validator.event(event)
     if verdict.status == "stale":
@@ -281,8 +298,12 @@ def render_transcript(messages: list[BaseMessage]) -> str:
     return "\n\n".join(lines)
 
 
-def self_summary(model, messages: list[BaseMessage]) -> str:
-    """The model's own compaction of `messages` (one call, no tools)."""
+def self_summary(model, messages: list[BaseMessage], *, usage: dict | None = None) -> str:
+    """The model's own compaction of `messages` (one call, no tools).
+
+    Pass `usage` to receive the call's token counts (the reply's `usage_metadata`)."""
     transcript = render_transcript(consistent_prefix(messages))
     reply = model.invoke([HumanMessage(f"<transcript>\n{transcript}\n</transcript>\n\n{SELF_SUMMARY_PROMPT}")])
+    if usage is not None:
+        usage.update(reply.usage_metadata or {})
     return message_text(reply.content).strip()
