@@ -67,7 +67,7 @@ Contributions:
 - An **evaluation harness** that interrupts agents and compares eight resume strategies,
   including a scenario where the world changes between sessions. Standard benchmarks
   hide that case.
-- A beta implementation on LangGraph 1.2 with 94 offline tests, SQLite persistence and a CLI.
+- A beta implementation on LangGraph 1.2 with 121 offline tests, SQLite persistence and a CLI.
 
 ## 2. Background and related work
 
@@ -252,7 +252,7 @@ the intended mechanics exactly. These are tests of the machinery, not of model b
   changed file, and the agent re-checks only that.
 - With nothing changed, `slim_validated` costs zero extra tool calls: the finding is
   trusted and the answer is given from the brief.
-- All 94 offline tests pass (`tests/`).
+- All 121 offline tests pass (`tests/`).
 
 ### 6.2 Live run 1: default prompt (gpt-oss:120b, 480 runs)
 
